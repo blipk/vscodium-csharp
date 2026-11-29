@@ -1,0 +1,11 @@
+# Work clone of the upstream extension that scripts/pq.py makes. It is never committed.
+/vscode-csharp/
+
+# Build output
+/vsix/
+*.vsix
+
+# Python tool caches
+__pycache__/
+.ruff_cache/
+.mypy_cache/

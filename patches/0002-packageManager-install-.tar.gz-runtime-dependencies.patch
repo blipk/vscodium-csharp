@@ -1,0 +1,539 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vsol <45532845+blipk@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:46:47 +1100
+Subject: [PATCH] packageManager: install .tar.gz runtime dependencies
+
+NetCoreDbg releases for Linux and macOS are .tar.gz archives, but the
+package manager can only install .zip archives. Add an installer for
+.tar.gz archives and use it when the package URL ends with .tar.gz or
+.tgz.
+
+The installer uses only Node.js modules (zlib and a small tar reader),
+so the package does not need a new npm dependency. It reads POSIX ustar,
+pax and GNU tar headers, checks the header checksums, sets the mode of
+the package "binaries" to 0755, and refuses entries outside the install
+folder.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../downloadAndInstallPackages.ts             |   8 +-
+ src/packageManager/tarGzInstaller.ts          | 321 ++++++++++++++++++
+ .../packages/tarGzInstaller.test.ts           | 155 +++++++++
+ 3 files changed, 483 insertions(+), 1 deletion(-)
+ create mode 100644 src/packageManager/tarGzInstaller.ts
+ create mode 100644 test/omnisharp/omnisharpUnitTests/packages/tarGzInstaller.test.ts
+
+diff --git a/src/packageManager/downloadAndInstallPackages.ts b/src/packageManager/downloadAndInstallPackages.ts
+index e32c01bbc4640162434b619477f7f8af5a662060..db95844cd801d0919160e4ff5a7d30d7515597f4 100644
+--- a/src/packageManager/downloadAndInstallPackages.ts
++++ b/src/packageManager/downloadAndInstallPackages.ts
+@@ -7,6 +7,7 @@ import { PackageError } from './packageError';
+ import { NestedError } from '../nestedError';
+ import { DownloadFile } from './fileDownloader';
+ import { InstallZip } from './zipInstaller';
++import { installTarGz, isTarGzUrl } from './tarGzInstaller';
+ import { EventStream } from '../eventStream';
+ import { NetworkSettingsProvider } from '../networkSettings';
+ import { AbsolutePathPackage } from './absolutePathPackage';
+@@ -49,7 +50,12 @@ export async function downloadAndInstallPackages(
+                 );
+                 if (downloadValidator(buffer, pkg.integrity, eventStream)) {
+                     installationStage = 'installPackage';
+-                    await InstallZip(buffer, pkg.description, pkg.installPath, pkg.binaries, eventStream);
++                    // vscodium-csharp: NetCoreDbg for Linux and macOS is a .tar.gz archive.
++                    if (isTarGzUrl(pkg.url)) {
++                        await installTarGz(buffer, pkg.description, pkg.installPath, pkg.binaries, eventStream);
++                    } else {
++                        await InstallZip(buffer, pkg.description, pkg.installPath, pkg.binaries, eventStream);
++                    }
+                     installationStage = 'touchLockFile';
+                     await touchInstallFile(pkg.installPath, InstallFileType.Lock);
+                     results[pkg.id] = true;
+diff --git a/src/packageManager/tarGzInstaller.ts b/src/packageManager/tarGzInstaller.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a39079c701a711b1de82b1a53bca641e34f4334c
+--- /dev/null
++++ b/src/packageManager/tarGzInstaller.ts
+@@ -0,0 +1,321 @@
++/* eslint-disable header/header */
++/*---------------------------------------------------------------------------------------------
++ *  vscodium-csharp: install runtime dependencies from .tar.gz archives.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import * as fs from 'fs';
++import * as path from 'path';
++import { promisify } from 'util';
++import { gunzip } from 'zlib';
++import { EventStream } from '../eventStream';
++import { NestedError } from '../nestedError';
++import { InstallationStart, ZipError } from '../shared/loggingEvents';
++import { AbsolutePath } from './absolutePath';
++
++/** The size of a tar header block and of a tar data block. */
++const blockSize = 512;
++
++/** A byte range in a tar header: the start offset and the end offset (exclusive). */
++type FieldRange = readonly [number, number];
++
++/** The byte ranges of the tar header fields that the installer reads (POSIX ustar and GNU tar). */
++const headerField = {
++    name: [0, 100],
++    mode: [100, 108],
++    size: [124, 136],
++    checksum: [148, 156],
++    type: [156, 157],
++    linkName: [157, 257],
++    magic: [257, 263],
++    prefix: [345, 500],
++} as const satisfies Record<string, FieldRange>;
++
++/** The tar entry types that the installer knows. */
++const entryType = {
++    file: '0',
++    oldFile: '\0',
++    contiguousFile: '7',
++    hardLink: '1',
++    symbolicLink: '2',
++    directory: '5',
++    gnuLongName: 'L',
++    gnuLongLinkName: 'K',
++    paxHeader: 'x',
++    paxGlobalHeader: 'g',
++} as const;
++
++/** The entry types that contain the data of a regular file. */
++const fileTypes: readonly string[] = [entryType.file, entryType.oldFile, entryType.contiguousFile];
++
++/** The magic value of POSIX ustar headers. Only these headers use the name prefix field. */
++const ustarMagic = 'ustar\0';
++
++/** The first bit of a number field is set when the number uses base-256 (GNU tar). */
++const base256Flag = 0x80;
++
++/** The radix of base-256 number fields. */
++const base256Radix = 256;
++
++/** The byte value that the checksum calculation uses for the bytes of the checksum field. */
++const checksumFieldByte = 0x20;
++
++/** The radix of the number fields in tar headers. */
++const octalRadix = 8;
++
++/** The radix of the record lengths in pax extended headers. */
++const decimalRadix = 10;
++
++/** File permissions when the archive gives no permissions. */
++const defaultFileMode = 0o664;
++
++/** File permissions of the files in the `binaries` list of a package. */
++const binaryFileMode = 0o755;
++
++/** Folder permissions. The zip installer uses the same value. */
++const directoryMode = 0o775;
++
++/** The permission bits that the installer keeps from the archive. */
++const permissionMask = 0o777;
++
++/** The file extensions of gzip-compressed tar archives. */
++const tarGzExtensions: readonly string[] = ['.tar.gz', '.tgz'];
++
++/** The message for an archive that is not a valid .tar.gz archive. The zip installer uses the same text. */
++const invalidArchiveMessage =
++    'C# Extension was unable to download its dependencies. Please check your internet connection. If you use a proxy server, please visit https://aka.ms/VsCodeCsharpNetworking';
++
++const gunzipAsync = promisify(gunzip);
++
++/** One file, folder or link in a tar archive. */
++interface TarEntry {
++    /** The path of the entry in the archive. */
++    path: string;
++    /** The tar entry type. See {@link entryType}. */
++    type: string;
++    /** The permission bits of the entry. */
++    mode: number;
++    /** The target of a link entry. */
++    linkPath: string;
++    /** The content of a file entry. */
++    data: Buffer;
++}
++
++/** Reads a text field that ends at the first null byte. */
++const readText = (header: Buffer, [start, end]: FieldRange): string => {
++    const field = header.subarray(start, end);
++    const terminator = field.indexOf(0);
++    return field.subarray(0, terminator === -1 ? field.length : terminator).toString('utf8');
++};
++
++/** Reads a number field. Tar uses octal text, or base-256 for big numbers (GNU tar). */
++const readNumber = (header: Buffer, range: FieldRange): number => {
++    const field = header.subarray(range[0], range[1]);
++    if ((field[0] & base256Flag) !== 0) {
++        return field.subarray(1).reduce((value, byte) => value * base256Radix + byte, field[0] & ~base256Flag);
++    }
++
++    const text = readText(header, range).trim();
++    return text.length === 0 ? 0 : parseInt(text, octalRadix);
++};
++
++/** Returns true if the header checksum is correct. */
++const hasValidChecksum = (header: Buffer): boolean => {
++    const [checksumStart, checksumEnd] = headerField.checksum;
++    let sum = 0;
++    for (let index = 0; index < blockSize; index++) {
++        sum += index >= checksumStart && index < checksumEnd ? checksumFieldByte : header[index];
++    }
++
++    return sum === readNumber(header, headerField.checksum);
++};
++
++/** Reads the records of a pax extended header ("<length> <key>=<value>\n"). */
++const readPaxRecords = (data: Buffer): Map<string, string> => {
++    const records = new Map<string, string>();
++    let offset = 0;
++    while (offset < data.length) {
++        const space = data.indexOf(' ', offset);
++        if (space === -1) {
++            break;
++        }
++
++        const length = parseInt(data.subarray(offset, space).toString('utf8'), decimalRadix);
++        if (!Number.isInteger(length) || length <= 0) {
++            break;
++        }
++
++        // The record ends with a newline that is not part of the value.
++        const record = data.subarray(space + 1, offset + length - 1).toString('utf8');
++        const equals = record.indexOf('=');
++        if (equals > 0) {
++            records.set(record.slice(0, equals), record.slice(equals + 1));
++        }
++
++        offset += length;
++    }
++
++    return records;
++};
++
++/** Reads a GNU long name entry. The name ends at the first null byte. */
++const readLongName = (data: Buffer): string => {
++    const terminator = data.indexOf(0);
++    return data.subarray(0, terminator === -1 ? data.length : terminator).toString('utf8');
++};
++
++/** Reads all entries of an uncompressed tar archive. */
++const readTarEntries = (archive: Buffer): TarEntry[] => {
++    const entries: TarEntry[] = [];
++    let offset = 0;
++    let longName: string | undefined;
++    let longLinkName: string | undefined;
++    let pax = new Map<string, string>();
++
++    while (offset + blockSize <= archive.length) {
++        const header = archive.subarray(offset, offset + blockSize);
++        if (header.every((byte) => byte === 0)) {
++            // A block of zeros marks the end of the archive.
++            break;
++        }
++
++        if (!hasValidChecksum(header)) {
++            throw new Error(`The tar header at byte ${offset} has a bad checksum.`);
++        }
++
++        const size = readNumber(header, headerField.size);
++        const dataStart = offset + blockSize;
++        const data = archive.subarray(dataStart, dataStart + size);
++        if (data.length !== size) {
++            throw new Error(`The tar entry at byte ${offset} is not complete.`);
++        }
++
++        offset = dataStart + Math.ceil(size / blockSize) * blockSize;
++
++        const type = header.toString('latin1', headerField.type[0], headerField.type[1]);
++        if (type === entryType.gnuLongName) {
++            longName = readLongName(data);
++            continue;
++        }
++        if (type === entryType.gnuLongLinkName) {
++            longLinkName = readLongName(data);
++            continue;
++        }
++        if (type === entryType.paxHeader) {
++            pax = readPaxRecords(data);
++            continue;
++        }
++        if (type === entryType.paxGlobalHeader) {
++            continue;
++        }
++
++        let name = readText(header, headerField.name);
++        const prefix = readText(header, headerField.prefix);
++        if (header.toString('latin1', headerField.magic[0], headerField.magic[1]) === ustarMagic && prefix) {
++            name = `${prefix}/${name}`;
++        }
++
++        entries.push({
++            path: pax.get('path') ?? longName ?? name,
++            type,
++            mode: readNumber(header, headerField.mode) & permissionMask,
++            linkPath: pax.get('linkpath') ?? longLinkName ?? readText(header, headerField.linkName),
++            data,
++        });
++
++        longName = undefined;
++        longLinkName = undefined;
++        pax = new Map<string, string>();
++    }
++
++    return entries;
++};
++
++/** Resolves a path in the archive to a path in the install folder. Paths outside the install folder cause an error. */
++const resolveInside = (installFolder: string, entryPath: string): string => {
++    const target = path.resolve(installFolder, entryPath);
++    const relative = path.relative(installFolder, target);
++    if (relative.startsWith('..') || path.isAbsolute(relative)) {
++        throw new Error(`The tar entry '${entryPath}' is outside the install folder.`);
++    }
++
++    return target;
++};
++
++/** Writes one archive entry to the install folder. */
++const writeEntry = async (entry: TarEntry, installFolder: string, binaryPaths: Set<string>): Promise<void> => {
++    const target = resolveInside(installFolder, entry.path);
++
++    if (entry.type === entryType.directory) {
++        await fs.promises.mkdir(target, { recursive: true, mode: directoryMode });
++        return;
++    }
++
++    if (fileTypes.includes(entry.type)) {
++        await fs.promises.mkdir(path.dirname(target), { recursive: true, mode: directoryMode });
++        const mode = binaryPaths.has(target) ? binaryFileMode : entry.mode || defaultFileMode;
++        await fs.promises.writeFile(target, entry.data, { mode });
++        // writeFile sets the mode only for a new file, so set it again for a file that was there.
++        await fs.promises.chmod(target, mode);
++        return;
++    }
++
++    if (entry.type === entryType.symbolicLink) {
++        resolveInside(installFolder, path.join(path.dirname(entry.path), entry.linkPath));
++        await fs.promises.mkdir(path.dirname(target), { recursive: true, mode: directoryMode });
++        await fs.promises.rm(target, { force: true });
++        await fs.promises.symlink(entry.linkPath, target);
++        return;
++    }
++
++    if (entry.type === entryType.hardLink) {
++        await fs.promises.mkdir(path.dirname(target), { recursive: true, mode: directoryMode });
++        await fs.promises.copyFile(resolveInside(installFolder, entry.linkPath), target);
++    }
++
++    // Packages do not use the other entry types (devices and FIFOs), so the installer ignores them.
++};
++
++/** Returns true if the URL of a package is a .tar.gz archive. */
++const isTarGzUrl = (url: string): boolean => {
++    const pathname = url.split(/[?#]/, 1)[0].toLowerCase();
++    return tarGzExtensions.some((extension) => pathname.endsWith(extension));
++};
++
++/**
++ * Extracts a .tar.gz archive into the install folder of a package.
++ * This works like `InstallZip`, but for .tar.gz archives such as the NetCoreDbg releases for Linux and macOS.
++ * It uses only Node.js modules: zlib for gzip and a small tar reader for the archive.
++ */
++const installTarGz = async (
++    buffer: Buffer,
++    description: string,
++    destinationInstallPath: AbsolutePath,
++    binaries: AbsolutePath[] | undefined,
++    eventStream: EventStream
++): Promise<void> => {
++    eventStream.post(new InstallationStart(description));
++
++    let entries: TarEntry[];
++    try {
++        entries = readTarEntries(await gunzipAsync(buffer));
++    } catch (error) {
++        eventStream.post(new ZipError(invalidArchiveMessage));
++        throw new NestedError(invalidArchiveMessage, error instanceof Error ? error : undefined);
++    }
++
++    const binaryPaths = new Set(binaries?.map((binary) => binary.value));
++    for (const entry of entries) {
++        try {
++            await writeEntry(entry, destinationInstallPath.value, binaryPaths);
++        } catch (error) {
++            const reason = error instanceof Error ? error.message : String(error);
++            throw new NestedError(
++                `Error extracting '${entry.path}' from tar.gz archive: ${reason}`,
++                error instanceof Error ? error : undefined
++            );
++        }
++    }
++};
++
++export { installTarGz, isTarGzUrl };
+diff --git a/test/omnisharp/omnisharpUnitTests/packages/tarGzInstaller.test.ts b/test/omnisharp/omnisharpUnitTests/packages/tarGzInstaller.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a4243be8bca762e26bb34e689e06c46d14366e4
+--- /dev/null
++++ b/test/omnisharp/omnisharpUnitTests/packages/tarGzInstaller.test.ts
+@@ -0,0 +1,155 @@
++/* eslint-disable header/header */
++/*---------------------------------------------------------------------------------------------
++ *  vscodium-csharp: tests for the .tar.gz installer.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { describe, test, expect, beforeEach, afterEach } from '@jest/globals';
++import archiver from 'archiver';
++import { stat } from 'fs/promises';
++import * as path from 'path';
++import { gzipSync } from 'zlib';
++import * as util from '../../../../src/common';
++import { CreateTmpDir, TmpAsset } from '../../../createTmpAsset';
++import { installTarGz, isTarGzUrl } from '../../../../src/packageManager/tarGzInstaller';
++import { EventStream } from '../../../../src/eventStream';
++import { PlatformInformation } from '../../../../src/shared/platform';
++import { BaseEvent, InstallationStart, ZipError } from '../../../../src/shared/loggingEvents';
++import { createTestFile, TestFile } from '../testAssets/testFile';
++import TestEventBus from '../testAssets/testEventBus';
++import { AbsolutePath } from '../../../../src/packageManager/absolutePath';
++
++/** The size of a tar block. */
++const tarBlockSize = 512;
++
++/** The message of the ZipError event for an archive that is not valid. */
++const invalidArchiveMessage =
++    'C# Extension was unable to download its dependencies. Please check your internet connection. If you use a proxy server, please visit https://aka.ms/VsCodeCsharpNetworking';
++
++/** Makes a .tar.gz archive with the archiver package, which writes POSIX ustar and pax headers. */
++const createTarGz = async (files: TestFile[]): Promise<Buffer> => {
++    const chunks: Buffer[] = [];
++    return new Promise<Buffer>((resolve, reject) => {
++        const archive = archiver('tar', { gzip: true });
++        archive.on('data', (chunk: Buffer) => chunks.push(chunk));
++        archive.on('error', reject);
++        archive.on('end', () => resolve(Buffer.concat(chunks)));
++        files.forEach((file) => archive.append(file.content, { name: file.path }));
++        archive.finalize().catch(reject);
++    });
++};
++
++/** Makes one tar entry by hand. archiver does not allow names such as '../file'. */
++const createRawTarEntry = (name: string, content: string): Buffer => {
++    const data = Buffer.from(content, 'utf8');
++    const header = Buffer.alloc(tarBlockSize);
++    header.write(name, 0, 'utf8');
++    header.write('0000644\0', 100, 'latin1');
++    header.write('0000000\0', 108, 'latin1');
++    header.write('0000000\0', 116, 'latin1');
++    header.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 'latin1');
++    header.write('00000000000\0', 136, 'latin1');
++    header.write('        ', 148, 'latin1');
++    header.write('0', 156, 'latin1');
++    header.write('ustar\0', 257, 'latin1');
++    header.write('00', 263, 'latin1');
++    const checksum = header.reduce((sum, byte) => sum + byte, 0);
++    header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 'latin1');
++    const padding = Buffer.alloc(Math.ceil(data.length / tarBlockSize) * tarBlockSize - data.length);
++    return Buffer.concat([header, data, padding]);
++};
++
++describe('TarGzInstaller', () => {
++    const binaries = [createTestFile('binary1', 'netcoredbg/binary1'), createTestFile('binary2', 'binary2')];
++    const longPath = `${'folder/'.repeat(20)}file3.txt`;
++    const files = [
++        createTestFile('file1', 'file1.txt'),
++        createTestFile('file2', 'netcoredbg/file2.txt'),
++        createTestFile('file3', longPath),
++    ];
++
++    let tmpInstallDir: TmpAsset;
++    let installationPath: AbsolutePath;
++    let archive: Buffer;
++    const fileDescription = 'somefile';
++    let eventStream: EventStream;
++    let eventBus: TestEventBus;
++
++    beforeEach(async () => {
++        eventStream = new EventStream();
++        eventBus = new TestEventBus(eventStream);
++        tmpInstallDir = await CreateTmpDir(true);
++        installationPath = new AbsolutePath(tmpInstallDir.name);
++        archive = await createTarGz([...files, ...binaries]);
++        util.setExtensionPath(tmpInstallDir.name);
++    });
++
++    test('The archive is extracted and all the files are present at the expected paths', async () => {
++        await installTarGz(archive, fileDescription, installationPath, [], eventStream);
++        for (const file of [...files, ...binaries]) {
++            const filePath = path.join(installationPath.value, file.path);
++            expect(await util.fileExists(filePath)).toBe(true);
++        }
++    });
++
++    test('A path longer than 100 characters (pax header) is extracted with its full name', async () => {
++        expect(longPath.length).toBeGreaterThan(100);
++        await installTarGz(archive, fileDescription, installationPath, [], eventStream);
++        expect(await util.fileExists(path.join(installationPath.value, longPath))).toBe(true);
++    });
++
++    test('The archive is extracted and all the expected events are created', async () => {
++        await installTarGz(archive, fileDescription, installationPath, [], eventStream);
++        const eventSequence: BaseEvent[] = [new InstallationStart(fileDescription)];
++        expect(eventBus.getEvents()).toStrictEqual(eventSequence);
++    });
++
++    test('The archive is extracted and the binaries have the expected permissions (except on Windows)', async () => {
++        if (!(await PlatformInformation.GetCurrent()).isWindows()) {
++            const absoluteBinaries = binaries.map((binary) =>
++                AbsolutePath.getAbsolutePath(installationPath.value, binary.path)
++            );
++            await installTarGz(archive, fileDescription, installationPath, absoluteBinaries, eventStream);
++            for (const binaryPath of absoluteBinaries) {
++                const mode = (await stat(binaryPath.value)).mode;
++                expect(mode & 0o7777).toEqual(0o755);
++            }
++        }
++    });
++
++    test('Error is thrown and an error event is created when the buffer is not a .tar.gz archive', async () => {
++        await expect(
++            installTarGz(Buffer.from('My file', 'utf8'), 'Text File', installationPath, [], eventStream)
++        ).rejects.toThrow();
++        const eventSequence: BaseEvent[] = [new InstallationStart('Text File'), new ZipError(invalidArchiveMessage)];
++        expect(eventBus.getEvents()).toStrictEqual(eventSequence);
++    });
++
++    test('Error is thrown when an entry is outside the install folder', async () => {
++        const entry = createRawTarEntry('../outside.txt', 'outside');
++        const unsafeArchive = gzipSync(Buffer.concat([entry, Buffer.alloc(tarBlockSize * 2)]));
++        await expect(installTarGz(unsafeArchive, 'Unsafe', installationPath, [], eventStream)).rejects.toThrow();
++        expect(await util.fileExists(path.join(installationPath.value, '..', 'outside.txt'))).toBe(false);
++    });
++
++    test('Error is thrown when a tar header has a bad checksum', async () => {
++        const entry = createRawTarEntry('file.txt', 'content');
++        entry.write('9', 0, 'latin1');
++        const corruptArchive = gzipSync(Buffer.concat([entry, Buffer.alloc(tarBlockSize * 2)]));
++        await expect(installTarGz(corruptArchive, 'Corrupt', installationPath, [], eventStream)).rejects.toThrow();
++    });
++
++    test('isTarGzUrl finds .tar.gz and .tgz URLs', () => {
++        expect(isTarGzUrl('https://example.com/netcoredbg-linux-amd64.tar.gz')).toBe(true);
++        expect(isTarGzUrl('https://example.com/package.TGZ?download=1')).toBe(true);
++        expect(isTarGzUrl('https://example.com/netcoredbg-win64.zip')).toBe(false);
++        expect(isTarGzUrl('https://example.com/file.tar.gz.zip')).toBe(false);
++    });
++
++    afterEach(async () => {
++        if (tmpInstallDir) {
++            tmpInstallDir.dispose();
++        }
++        eventBus.dispose();
++    });
++});

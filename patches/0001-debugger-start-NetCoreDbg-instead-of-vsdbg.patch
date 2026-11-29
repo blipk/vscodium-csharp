@@ -1,0 +1,378 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vsol <45532845+blipk@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:43:48 +1100
+Subject: [PATCH] debugger: start NetCoreDbg instead of vsdbg
+
+The vsdbg license allows it only in Microsoft builds of VS Code. Start the
+MIT-licensed NetCoreDbg from Samsung as the debug adapter for all .NET
+debug types instead.
+
+- Local debugging starts .debugger/netcoredbg/netcoredbg --interpreter=vscode.
+- With "pipeTransport", VS Code speaks the Debug Adapter Protocol through
+  the pipe program, which starts "debuggerPath" (default: netcoredbg) on
+  the other computer. "${debuggerCommand}" in "pipeArgs" is replaced with
+  the debugger command. The local debugger is not necessary in this case.
+- The vsdbg target architecture logic is removed, because NetCoreDbg has
+  one executable for each platform.
+
+Tests: test/omnisharp/omnisharpUnitTests/coreclrDebug/netcoredbg.test.ts
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/coreclrDebug/activate.ts                  |  27 ++--
+ src/coreclrDebug/netcoredbg.ts                | 141 ++++++++++++++++++
+ .../coreclrDebug/netcoredbg.test.ts           | 136 +++++++++++++++++
+ 3 files changed, 289 insertions(+), 15 deletions(-)
+ create mode 100644 src/coreclrDebug/netcoredbg.ts
+ create mode 100644 test/omnisharp/omnisharpUnitTests/coreclrDebug/netcoredbg.test.ts
+
+diff --git a/src/coreclrDebug/activate.ts b/src/coreclrDebug/activate.ts
+index 0101c4797ae656af9e3039c0aaf1b6d608909de4..91127a19ff672de8b28f32c355856f9ffbf6c7d1 100644
+--- a/src/coreclrDebug/activate.ts
++++ b/src/coreclrDebug/activate.ts
+@@ -6,7 +6,8 @@
+ import * as path from 'path';
+ import * as vscode from 'vscode';
+ import * as common from '../common';
+-import { CoreClrDebugUtil, getTargetArchitecture, MINIMUM_SUPPORT_MACOS_DISPLAY_NAME } from './util';
++import { CoreClrDebugUtil, MINIMUM_SUPPORT_MACOS_DISPLAY_NAME } from './util';
++import { createLocalExecutable, createPipeTransportExecutable, getPipeTransport } from './netcoredbg';
+ import { PlatformInformation } from '../shared/platform';
+ import {
+     DebuggerPrerequisiteWarning,
+@@ -270,8 +271,11 @@ export class DebugAdapterExecutableFactory implements vscode.DebugAdapterDescrip
+     ): Promise<vscode.DebugAdapterDescriptor> {
+         const util = new CoreClrDebugUtil(common.getExtensionPath());
+ 
++        // vscodium-csharp: a debugger on another computer (pipeTransport) does not need the local debugger.
++        const pipeTransport = getPipeTransport(_session.configuration);
++
+         // Check for .debugger folder. Handle if it does not exist.
+-        if (!CoreClrDebugUtil.existsSync(util.debugAdapterDir())) {
++        if (pipeTransport === undefined && !CoreClrDebugUtil.existsSync(util.debugAdapterDir())) {
+             // our install.complete file does not exist yet, meaning we have not completed the installation. Try to figure out what if anything the package manager is doing
+             // the order in which files are dealt with is this:
+             // 1. install.Begin is created
+@@ -316,19 +320,11 @@ export class DebugAdapterExecutableFactory implements vscode.DebugAdapterDescrip
+         // debugger has finished installation, kick off our debugger process
+ 
+         // use the executable specified in the package.json if it exists or determine it based on some other information (e.g. the session)
+-        if (!executable) {
++        if (!executable && pipeTransport !== undefined) {
++            // vscodium-csharp: start NetCoreDbg on the other computer through the pipe program.
++            executable = createPipeTransportExecutable(pipeTransport);
++        } else if (!executable) {
+             const dotNetInfo = await getDotnetInfo(omnisharpOptions.dotNetCliPaths);
+-            const targetArchitecture = getTargetArchitecture(
+-                this.platformInfo,
+-                _session.configuration.targetArchitecture,
+-                dotNetInfo
+-            );
+-            const command = path.join(
+-                common.getExtensionPath(),
+-                '.debugger',
+-                targetArchitecture,
+-                'vsdbg-ui' + CoreClrDebugUtil.getPlatformExeExtension()
+-            );
+ 
+             // Look to see if DOTNET_ROOT is set, then use dotnet cli path
+             const dotnetRoot: string =
+@@ -343,7 +339,8 @@ export class DebugAdapterExecutableFactory implements vscode.DebugAdapterDescrip
+                 };
+             }
+ 
+-            executable = new vscode.DebugAdapterExecutable(command, [], options);
++            // vscodium-csharp: start the NetCoreDbg that this extension contains, not vsdbg.
++            executable = createLocalExecutable(options);
+         }
+ 
+         // make VS Code launch the DA executable
+diff --git a/src/coreclrDebug/netcoredbg.ts b/src/coreclrDebug/netcoredbg.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cdee057d865373e723837ed51eacf59fa0c5da0
+--- /dev/null
++++ b/src/coreclrDebug/netcoredbg.ts
+@@ -0,0 +1,141 @@
++/* eslint-disable header/header */
++/*---------------------------------------------------------------------------------------------
++ *  vscodium-csharp: start NetCoreDbg as the .NET debug adapter.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import * as path from 'path';
++import * as vscode from 'vscode';
++import * as common from '../common';
++import { CoreClrDebugUtil } from './util';
++
++/** The name of the NetCoreDbg folder and executable in the debugger folder. */
++const netCoreDbgName = 'netcoredbg';
++
++/** The folder in the extension that contains the debugger packages. */
++const debuggerFolderName = '.debugger';
++
++/** The NetCoreDbg arguments that start the Debug Adapter Protocol on stdin and stdout. */
++const debugAdapterArgs: readonly string[] = ['--interpreter=vscode'];
++
++/** The remote NetCoreDbg command when `pipeTransport.debuggerPath` is not set. */
++const defaultRemoteDebuggerPath = netCoreDbgName;
++
++/** The text in `pipeArgs` that the debugger command replaces. */
++const debuggerCommandPlaceholder = '${debuggerCommand}';
++
++/** Characters that make an argument need quotes on a remote shell. */
++const charactersThatNeedQuotes = /[\s"]/;
++
++/** The `pipeTransport` launch option. See `src/tools/OptionsSchema.json`. */
++interface PipeTransport {
++    /** The program that relays stdin and stdout to the target computer, for example `ssh`. */
++    pipeProgram: string;
++    /** The arguments of the pipe program. */
++    pipeArgs: string[];
++    /** The working directory of the pipe program. */
++    pipeCwd?: string;
++    /** More environment variables for the pipe program. */
++    pipeEnv?: Record<string, string>;
++    /** The path of NetCoreDbg on the target computer. */
++    debuggerPath: string;
++    /** The NetCoreDbg arguments. The default is `--interpreter=vscode`. */
++    debuggerArgs: string[];
++    /** If true, put quotes around parts of the debugger command that contain spaces. */
++    quoteArgs: boolean;
++}
++
++/** Returns true if the value is a string. */
++const isString = (value: unknown): value is string => typeof value === 'string';
++
++/** Returns true if the value is an array of strings. */
++const isStringArray = (value: unknown): value is string[] => Array.isArray(value) && value.every(isString);
++
++/** Returns true if the value is an object that has only string values. */
++const isStringRecord = (value: unknown): value is Record<string, string> =>
++    typeof value === 'object' && value !== null && !Array.isArray(value) && Object.values(value).every(isString);
++
++/** Returns the path of the NetCoreDbg executable that this extension contains. */
++const getBundledNetCoreDbgPath = (): string =>
++    path.join(
++        common.getExtensionPath(),
++        debuggerFolderName,
++        netCoreDbgName,
++        netCoreDbgName + CoreClrDebugUtil.getPlatformExeExtension()
++    );
++
++/**
++ * Reads the `pipeTransport` option of a debug configuration.
++ * Returns undefined if the option is not set or has no `pipeProgram`.
++ */
++const getPipeTransport = (configuration: vscode.DebugConfiguration): PipeTransport | undefined => {
++    const value: unknown = configuration.pipeTransport;
++    if (typeof value !== 'object' || value === null) {
++        return undefined;
++    }
++
++    const options = value as Record<string, unknown>;
++    if (!isString(options.pipeProgram) || options.pipeProgram.length === 0) {
++        return undefined;
++    }
++
++    let pipeArgs: string[] = [];
++    if (isStringArray(options.pipeArgs)) {
++        pipeArgs = options.pipeArgs;
++    } else if (isString(options.pipeArgs) && options.pipeArgs.length > 0) {
++        pipeArgs = [options.pipeArgs];
++    }
++
++    return {
++        pipeProgram: options.pipeProgram,
++        pipeArgs,
++        pipeCwd: isString(options.pipeCwd) && options.pipeCwd.length > 0 ? options.pipeCwd : undefined,
++        pipeEnv: isStringRecord(options.pipeEnv) ? options.pipeEnv : undefined,
++        debuggerPath:
++            isString(options.debuggerPath) && options.debuggerPath.length > 0
++                ? options.debuggerPath
++                : defaultRemoteDebuggerPath,
++        debuggerArgs: isStringArray(options.debuggerArgs) ? options.debuggerArgs : [...debugAdapterArgs],
++        quoteArgs: options.quoteArgs !== false,
++    };
++};
++
++/** Puts quotes around an argument if it contains spaces or quotes. */
++const quoteArgument = (argument: string): string =>
++    charactersThatNeedQuotes.test(argument) ? `"${argument.replace(/"/g, '\\"')}"` : argument;
++
++/**
++ * Makes the debug adapter that starts NetCoreDbg on another computer through a pipe program.
++ * VS Code speaks the Debug Adapter Protocol through the stdin and stdout of the pipe program.
++ * If an argument in `pipeArgs` contains `${debuggerCommand}`, the debugger command replaces it.
++ * Otherwise the debugger command goes after the last pipe argument.
++ */
++const createPipeTransportExecutable = (pipeTransport: PipeTransport): vscode.DebugAdapterExecutable => {
++    const debuggerCommand = [pipeTransport.debuggerPath, ...pipeTransport.debuggerArgs];
++    const commandParts = pipeTransport.quoteArgs ? debuggerCommand.map(quoteArgument) : debuggerCommand;
++    const hasPlaceholder = pipeTransport.pipeArgs.some((argument) => argument.includes(debuggerCommandPlaceholder));
++    const args = hasPlaceholder
++        ? pipeTransport.pipeArgs.map((argument) =>
++              argument.split(debuggerCommandPlaceholder).join(commandParts.join(' '))
++          )
++        : [...pipeTransport.pipeArgs, ...commandParts];
++
++    const options: vscode.DebugAdapterExecutableOptions = {};
++    if (pipeTransport.pipeCwd) {
++        options.cwd = pipeTransport.pipeCwd;
++    }
++    if (pipeTransport.pipeEnv) {
++        options.env = pipeTransport.pipeEnv;
++    }
++
++    return new vscode.DebugAdapterExecutable(pipeTransport.pipeProgram, args, options);
++};
++
++/** Makes the debug adapter that starts the NetCoreDbg that this extension contains. */
++const createLocalExecutable = (
++    options: vscode.DebugAdapterExecutableOptions | undefined
++): vscode.DebugAdapterExecutable =>
++    new vscode.DebugAdapterExecutable(getBundledNetCoreDbgPath(), [...debugAdapterArgs], options);
++
++export { createLocalExecutable, createPipeTransportExecutable, getBundledNetCoreDbgPath, getPipeTransport };
++export type { PipeTransport };
+diff --git a/test/omnisharp/omnisharpUnitTests/coreclrDebug/netcoredbg.test.ts b/test/omnisharp/omnisharpUnitTests/coreclrDebug/netcoredbg.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9975c5834ef633a8f4b175aab65f573c21d9b6c
+--- /dev/null
++++ b/test/omnisharp/omnisharpUnitTests/coreclrDebug/netcoredbg.test.ts
+@@ -0,0 +1,136 @@
++/* eslint-disable header/header */
++/*---------------------------------------------------------------------------------------------
++ *  vscodium-csharp: tests for the NetCoreDbg debug adapter commands.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { describe, test, expect, jest, beforeAll } from '@jest/globals';
++import * as path from 'path';
++import * as vscode from 'vscode';
++import * as common from '../../../../src/common';
++import {
++    createLocalExecutable,
++    createPipeTransportExecutable,
++    getPipeTransport,
++} from '../../../../src/coreclrDebug/netcoredbg';
++
++// The fake vscode module of the unit tests has no DebugAdapterExecutable, so add a simple one.
++jest.mock('vscode', () => ({
++    DebugAdapterExecutable: class {
++        constructor(
++            public readonly command: string,
++            public readonly args: string[],
++            public readonly options?: object
++        ) {}
++    },
++}));
++
++/** A debug configuration with only the fields that the tests use. */
++const configuration = (fields: object): vscode.DebugConfiguration => ({
++    type: 'coreclr',
++    name: 'test',
++    request: 'launch',
++    ...fields,
++});
++
++/** The extension folder for the tests. */
++const extensionPath = path.resolve('/extension');
++
++describe('NetCoreDbg debug adapter', () => {
++    beforeAll(() => {
++        common.setExtensionPath(extensionPath);
++    });
++
++    test('The local adapter starts the NetCoreDbg in the extension with --interpreter=vscode', () => {
++        const options = { env: { DOTNET_ROOT: '/dotnet' } };
++        const executable = createLocalExecutable(options);
++        const executableName = process.platform === 'win32' ? 'netcoredbg.exe' : 'netcoredbg';
++        expect(executable.command).toBe(path.join(extensionPath, '.debugger', 'netcoredbg', executableName));
++        expect(executable.args).toStrictEqual(['--interpreter=vscode']);
++        expect(executable.options).toBe(options);
++    });
++
++    test('getPipeTransport returns undefined without pipeTransport or pipeProgram', () => {
++        expect(getPipeTransport(configuration({}))).toBeUndefined();
++        expect(getPipeTransport(configuration({ pipeTransport: 'ssh' }))).toBeUndefined();
++        expect(getPipeTransport(configuration({ pipeTransport: { pipeArgs: ['host'] } }))).toBeUndefined();
++    });
++
++    test('getPipeTransport uses the defaults for the missing options', () => {
++        const pipeTransport = getPipeTransport(
++            configuration({ pipeTransport: { pipeProgram: 'ssh', pipeArgs: 'host' } })
++        );
++        expect(pipeTransport).toStrictEqual({
++            pipeProgram: 'ssh',
++            pipeArgs: ['host'],
++            pipeCwd: undefined,
++            pipeEnv: undefined,
++            debuggerPath: 'netcoredbg',
++            debuggerArgs: ['--interpreter=vscode'],
++            quoteArgs: true,
++        });
++    });
++
++    test('The pipe adapter adds the debugger command after the pipe arguments', () => {
++        const pipeTransport = getPipeTransport(
++            configuration({
++                pipeTransport: {
++                    pipeProgram: 'ssh',
++                    pipeArgs: ['-T', 'user@host'],
++                    pipeCwd: '/work',
++                    pipeEnv: { SSH_AUTH_SOCK: '/agent' },
++                    debuggerPath: '/opt/net core dbg/netcoredbg',
++                },
++            })
++        );
++        expect(pipeTransport).toBeDefined();
++        const executable = createPipeTransportExecutable(pipeTransport!);
++        expect(executable.command).toBe('ssh');
++        expect(executable.args).toStrictEqual([
++            '-T',
++            'user@host',
++            '"/opt/net core dbg/netcoredbg"',
++            '--interpreter=vscode',
++        ]);
++        expect(executable.options).toStrictEqual({ cwd: '/work', env: { SSH_AUTH_SOCK: '/agent' } });
++    });
++
++    test('The pipe adapter puts the debugger command in place of ${debuggerCommand}', () => {
++        const pipeTransport = getPipeTransport(
++            configuration({
++                pipeTransport: {
++                    pipeProgram: 'docker',
++                    pipeArgs: ['exec', '-i', 'app', 'sh', '-c', 'exec ${debuggerCommand}'],
++                    debuggerPath: '/usr/bin/netcoredbg',
++                    debuggerArgs: ['--interpreter=vscode', '--engineLogging=/tmp/log'],
++                },
++            })
++        );
++        const executable = createPipeTransportExecutable(pipeTransport!);
++        expect(executable.command).toBe('docker');
++        expect(executable.args).toStrictEqual([
++            'exec',
++            '-i',
++            'app',
++            'sh',
++            '-c',
++            'exec /usr/bin/netcoredbg --interpreter=vscode --engineLogging=/tmp/log',
++        ]);
++        expect(executable.options).toStrictEqual({});
++    });
++
++    test('The pipe adapter does not add quotes when quoteArgs is false', () => {
++        const pipeTransport = getPipeTransport(
++            configuration({
++                pipeTransport: {
++                    pipeProgram: 'ssh',
++                    pipeArgs: ['host'],
++                    debuggerPath: '/a b/netcoredbg',
++                    quoteArgs: false,
++                },
++            })
++        );
++        const executable = createPipeTransportExecutable(pipeTransport!);
++        expect(executable.args).toStrictEqual(['host', '/a b/netcoredbg', '--interpreter=vscode']);
++    });
++});

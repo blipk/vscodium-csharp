@@ -1,0 +1,8 @@
+{
+  "publisher": "blipk",
+  "displayName": "C# with NetCoreDbg",
+  "description": "Base language support for C# with the libre NetCoreDbg debugger",
+  "author": "blipk",
+  "repository": "https://github.com/blipk/vscodium-csharp",
+  "remoteDebuggerPathExample": "/usr/bin/netcoredbg"
+}

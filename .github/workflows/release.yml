@@ -1,0 +1,122 @@
+# Builds the VSIX packages, makes a GitHub release with them, and publishes them to Open VSX.
+# The update-upstream workflow calls this workflow after it moves the patch queue to a new upstream
+# release. You can also start it manually. A second run for the same version replaces the release
+# assets, and Open VSX skips a version that it already has.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The VSIX version (X.Y.Z). Empty means the version of the pinned upstream tag.
+        type: string
+        default: ''
+      open-vsx:
+        description: Publish to Open VSX
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit of this repository to release. Empty means the commit of the event.
+        type: string
+        default: ''
+      version:
+        description: The VSIX version. Empty means the version of the pinned upstream tag.
+        type: string
+        default: ''
+      open-vsx:
+        description: Publish to Open VSX.
+        type: boolean
+        default: true
+    secrets:
+      OPEN_VSX_TOKEN:
+        description: An Open VSX access token that can publish to the namespace of the publisher.
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ inputs.ref }}
+      version: ${{ inputs.version }}
+
+  publish:
+    name: Publish ${{ needs.build.outputs.version }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      RELEASE_TAG: v${{ needs.build.outputs.version }}
+      SHA: ${{ needs.build.outputs.sha }}
+      PRERELEASE: ${{ needs.build.outputs.prerelease }}
+      UPSTREAM_TAG: ${{ needs.build.outputs.upstream-tag }}
+    steps:
+      - name: Download the VSIX packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: vsix-*
+          path: vsix
+          merge-multiple: true
+
+      - name: Show the VSIX packages
+        run: ls -l vsix
+
+      - name: Make or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            echo "The release $RELEASE_TAG exists. Replace its VSIX packages."
+            gh release upload "$RELEASE_TAG" vsix/*.vsix --clobber
+            exit 0
+          fi
+
+          notes="Made from upstream [${UPSTREAM_TAG}](https://github.com/dotnet/vscode-csharp/releases/tag/${UPSTREAM_TAG}) with the patches of commit ${SHA}.
+
+          Upstream changes: [CHANGELOG.md](https://github.com/dotnet/vscode-csharp/blob/${UPSTREAM_TAG}/CHANGELOG.md).
+
+          Download the \`.vsix\` file for your platform and run **Extensions: Install from VSIX...** in VSCodium, or install \`blipk.csharp\` from Open VSX."
+
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" vsix/*.vsix \
+            --target "$SHA" \
+            --title "$RELEASE_TAG" \
+            --notes "$notes" \
+            "${flags[@]}"
+
+      - name: Install Node.js
+        if: inputs.open-vsx
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Publish to Open VSX
+        if: inputs.open-vsx
+        env:
+          OVSX_PAT: ${{ secrets.OPEN_VSX_TOKEN }}
+        run: |
+          if [ -z "$OVSX_PAT" ]; then
+            echo "::error::The OPEN_VSX_TOKEN secret is not set. Add it in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--pre-release)
+          fi
+          npx --yes ovsx@1.4.0 publish --skip-duplicate --packagePath vsix/*.vsix "${flags[@]}"

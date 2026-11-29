@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vsol <45532845+blipk@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:47:51 +1100
+Subject: [PATCH] branding: use the fork extension ID
+
+The fork is published as "blipk.csharp", so VS Code does not find the
+extension with "ms-dotnettools.csharp". Set CSharpExtensionId to the fork
+ID and use it for Razor and for the settings in the issue report.
+
+The package.json transform in scripts/pq.py changes the extension ID in
+package.json. Change both if the publisher in branding.json changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/constants/csharpExtensionId.ts       | 3 ++-
+ src/lsptoolshost/logging/loggingUtils.ts | 5 +++--
+ src/razor/src/razorExtensionId.ts        | 3 ++-
+ 3 files changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/src/constants/csharpExtensionId.ts b/src/constants/csharpExtensionId.ts
+index 1f3fe6f573e68495e3109d6c3f0801bc4fea11dd..e588d3f5a33497c8fa9114c11bccb829722acd88 100644
+--- a/src/constants/csharpExtensionId.ts
++++ b/src/constants/csharpExtensionId.ts
+@@ -3,4 +3,5 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-export const CSharpExtensionId = 'ms-dotnettools.csharp';
++// vscodium-csharp: the fork extension ID ("publisher.name" in package.json, see branding.json).
++export const CSharpExtensionId = 'blipk.csharp';
+diff --git a/src/lsptoolshost/logging/loggingUtils.ts b/src/lsptoolshost/logging/loggingUtils.ts
+index 33e1d3b6eed02226de612c9ed9003684bfdf1a48..f5416314366a6f2375491f50ab1cf75e4e077148 100644
+--- a/src/lsptoolshost/logging/loggingUtils.ts
++++ b/src/lsptoolshost/logging/loggingUtils.ts
+@@ -11,6 +11,7 @@ import { execChildProcess } from '../../common';
+ import { ObservableLogOutputChannel } from './observableLogOutputChannel';
+ import { ActivityLogCapture, ActivityLogResult } from '../../csharpExtensionExports';
+ import { RoslynLanguageServer } from '../server/roslynLanguageServer';
++import { CSharpExtensionId } from '../../constants/csharpExtensionId';
+ 
+ /**
+  * Configuration for a dump tool.
+@@ -418,8 +419,8 @@ export async function readLogFileContent(
+  * Returns a formatted JSON string.
+  */
+ export function gatherCurrentSettings(): string {
+-    const extensionId = 'ms-dotnettools.csharp';
+-    const extension = vscode.extensions.getExtension(extensionId);
++    // vscodium-csharp: use the fork extension ID.
++    const extension = vscode.extensions.getExtension(CSharpExtensionId);
+ 
+     if (!extension) {
+         return JSON.stringify({ error: 'Could not find C# extension' }, null, 2);
+diff --git a/src/razor/src/razorExtensionId.ts b/src/razor/src/razorExtensionId.ts
+index 690ca02414409e771732c55832c501d6747c0e3a..10a539413120aafe407655d30d6b5e38aaa87bdf 100644
+--- a/src/razor/src/razorExtensionId.ts
++++ b/src/razor/src/razorExtensionId.ts
+@@ -4,4 +4,5 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ // The Razor experience is shipped as part of OmniSharp, this is their extension ID.
+-export const razorExtensionId = 'ms-dotnettools.csharp';
++// vscodium-csharp: Razor is part of this extension, so use the fork extension ID.
++export { CSharpExtensionId as razorExtensionId } from '../../constants/csharpExtensionId';

@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vsol <45532845+blipk@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:49:32 +1100
+Subject: [PATCH] packaging: build selected targets with a version from the
+ environment
+
+The fork CI builds a shallow clone of an upstream release tag in one job
+for each VS Code target. nbgv cannot calculate a version from a shallow
+clone, and the upstream task always builds all targets.
+
+- CSHARP_VSIX_VERSION sets the VSIX version. If it is not set, nbgv
+  calculates the version as before.
+- "npm run vsix:release:package -- --target linux-x64" builds only that
+  target. Give --target again for more targets. Without --target, the
+  task builds all targets as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tasks/packaging/forkPackaging.ts         | 86 ++++++++++++++++++++++++
+ tasks/packaging/offlinePackagingTasks.ts |  7 +-
+ tasks/packaging/vsixReleasePackage.ts    |  3 +
+ 3 files changed, 94 insertions(+), 2 deletions(-)
+ create mode 100644 tasks/packaging/forkPackaging.ts
+
+diff --git a/tasks/packaging/forkPackaging.ts b/tasks/packaging/forkPackaging.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c21113303740087a3d9ed03f51d805ba734d4fa9
+--- /dev/null
++++ b/tasks/packaging/forkPackaging.ts
+@@ -0,0 +1,86 @@
++/* eslint-disable header/header */
++/*---------------------------------------------------------------------------------------------
++ *  vscodium-csharp: packaging options for the fork CI.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import * as cp from 'child_process';
++import * as nbgv from 'nerdbank-gitversioning';
++import * as semver from 'semver';
++import { rootPath } from '../projectPaths';
++
++/**
++ * The environment variable that sets the VSIX version.
++ * The fork CI builds a shallow clone of an upstream tag. nbgv cannot calculate a version from a
++ * shallow clone, so the CI gives the version of the tag in this variable.
++ */
++const versionEnvironmentVariable = 'CSHARP_VSIX_VERSION';
++
++/** The version fields that the packaging task uses. */
++type PackageVersionInfo = Pick<nbgv.IGitVersion, 'npmPackageVersion'>;
++
++/** A packaging entry that has a VS Code target, for example 'linux-x64'. */
++interface TargetEntry {
++    vsixPlatform: { vsceTarget: string };
++}
++
++/** Returns the version from the environment, or undefined if it is not set. */
++const getVersionOverride = (): string | undefined => {
++    const version = process.env[versionEnvironmentVariable]?.trim();
++    if (!version) {
++        return undefined;
++    }
++
++    if (semver.valid(version) === null) {
++        throw new Error(`${versionEnvironmentVariable} is not a semantic version: '${version}'`);
++    }
++
++    return version;
++};
++
++/** Gets the VSIX version: the version from the environment, or the nbgv version. */
++const getVersion = async (): Promise<PackageVersionInfo> => {
++    const version = getVersionOverride();
++    return version === undefined ? nbgv.getVersion() : { npmPackageVersion: version };
++};
++
++/** Writes the VSIX version to package.json, the same as nbgv does. */
++const setPackageVersion = async (): Promise<void> => {
++    const version = getVersionOverride();
++    if (version === undefined) {
++        return nbgv.setPackageVersion();
++    }
++
++    console.log(`Setting package version to ${version} from ${versionEnvironmentVariable}`);
++    // The version is a valid semantic version, so it is safe in the command line.
++    cp.execSync(`npm version ${version} --no-git-tag-version --allow-same-version`, {
++        cwd: rootPath,
++        stdio: 'inherit',
++    });
++};
++
++/** Resets the package.json version to the placeholder, the same as nbgv does. */
++const resetPackageVersionPlaceholder = async (): Promise<void> => nbgv.resetPackageVersionPlaceholder();
++
++/** The nbgv functions that the packaging task uses, with support for the version override. */
++const nbgvWithVersionOverride = { getVersion, setPackageVersion, resetPackageVersionPlaceholder };
++
++/**
++ * Returns the packaging entries for the VS Code targets in `targets`.
++ * Returns all entries if `targets` is undefined or empty. An unknown target causes an error.
++ */
++const selectTargets = <T extends TargetEntry>(entries: T[], targets: string[] | undefined): T[] => {
++    if (targets === undefined || targets.length === 0) {
++        return entries;
++    }
++
++    const known = new Set(entries.map((entry) => entry.vsixPlatform.vsceTarget));
++    const unknown = targets.filter((target) => !known.has(target));
++    if (unknown.length > 0) {
++        throw new Error(`Unknown VSIX targets: ${unknown.join(', ')}. Known targets: ${[...known].join(', ')}`);
++    }
++
++    return entries.filter((entry) => targets.includes(entry.vsixPlatform.vsceTarget));
++};
++
++export { nbgvWithVersionOverride, selectTargets };
+diff --git a/tasks/packaging/offlinePackagingTasks.ts b/tasks/packaging/offlinePackagingTasks.ts
+index 5ac4740cf45bdc18687b36948851b8981fd8d27c..31f2eed05d45ec90db573c0bd162421e53bc2c7e 100644
+--- a/tasks/packaging/offlinePackagingTasks.ts
++++ b/tasks/packaging/offlinePackagingTasks.ts
+@@ -5,7 +5,8 @@
+ 
+ import * as cp from 'child_process';
+ import * as fs from 'fs';
+-import * as nbgv from 'nerdbank-gitversioning';
++// vscodium-csharp: nbgv with the CSHARP_VSIX_VERSION override, and the --target option.
++import { nbgvWithVersionOverride as nbgv, selectTargets } from './forkPackaging';
+ import { Logger } from '../../src/logger';
+ import { PlatformInformation } from '../../src/shared/platform';
+ import { CsharpLoggerObserver } from '../../src/shared/observers/csharpLoggerObserver';
+@@ -38,6 +39,8 @@ export interface VsixReleasePackageOptions {
+     prerelease: boolean;
+     outputFolder: string;
+     codeExtensionPath: string;
++    /** vscodium-csharp: the VS Code targets to build. Undefined means all targets. */
++    targets?: string[];
+ }
+ 
+ const versionFileName = 'version.nfo';
+@@ -141,7 +144,7 @@ export async function vsixReleasePackageDarwinTask(options: VsixReleasePackageOp
+ }
+ 
+ export async function vsixReleasePackageTask(options: VsixReleasePackageOptions): Promise<void> {
+-    for (const entry of platformEntries) {
++    for (const entry of selectTargets(platformEntries, options.targets)) {
+         await doPackageOffline(entry.vsixPlatform, options);
+     }
+ }
+diff --git a/tasks/packaging/vsixReleasePackage.ts b/tasks/packaging/vsixReleasePackage.ts
+index 7a98e0a5af991673c87168354ff7ec517db3ee81..7f761fc3d94ad2d7e3faf700ce073aa5251926c2 100644
+--- a/tasks/packaging/vsixReleasePackage.ts
++++ b/tasks/packaging/vsixReleasePackage.ts
+@@ -14,6 +14,8 @@ const { values } = parseArgs({
+         prerelease: { type: 'boolean' },
+         outputFolder: { type: 'string', short: 'o' },
+         codeExtensionPath: { type: 'string' },
++        // vscodium-csharp: build only these VS Code targets. Give the option again for each target.
++        target: { type: 'string', multiple: true },
+     },
+     strict: true,
+ });
+@@ -22,6 +24,7 @@ const options: VsixReleasePackageOptions = {
+     prerelease: values.prerelease ?? false,
+     outputFolder: path.resolve(values.outputFolder ?? path.join(rootPath, 'vsix')),
+     codeExtensionPath: path.resolve(values.codeExtensionPath ?? rootPath),
++    targets: values.target,
+ };
+ 
+ runTask(async () => await vsixReleasePackageTask(options));

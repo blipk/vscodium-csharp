@@ -1,0 +1,161 @@
+# Applies the patch queue to the pinned upstream release, runs the unit tests, and builds one
+# VSIX package for each target that has a NetCoreDbg package. See docs/patch-queue.md.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit of this repository to build. Empty means the commit of the event.
+        type: string
+        default: ''
+      version:
+        description: The VSIX version. Empty means the version of the pinned upstream tag.
+        type: string
+        default: ''
+    outputs:
+      version:
+        description: The VSIX version.
+        value: ${{ jobs.check.outputs.version }}
+      prerelease:
+        description: true if the pinned upstream tag is a prerelease.
+        value: ${{ jobs.check.outputs.prerelease }}
+      upstream-tag:
+        description: The pinned upstream tag.
+        value: ${{ jobs.check.outputs.upstream-tag }}
+      sha:
+        description: The commit of this repository that the packages come from.
+        value: ${{ jobs.check.outputs.sha }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.event_name }}-${{ github.ref }}-${{ inputs.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The Node.js version of the upstream CI (azure-pipelines/install-node.yml).
+  NODE_VERSION: '24'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  check:
+    name: Apply patches and run unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      upstream-tag: ${{ steps.version.outputs.tag }}
+      targets: ${{ steps.targets.outputs.targets }}
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Record the commit
+        id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Install uv
+        # setup-uv has no major version tag (v10), so use an exact version.
+        uses: astral-sh/setup-uv@v10.3.3
+
+      - name: Check the Python tools
+        run: |
+          uvx ruff check scripts/
+          uvx ruff format --check scripts/
+          uvx mypy --strict scripts/
+
+      - name: Apply the patch queue and the transforms
+        run: scripts/pq.py prepare
+
+      - name: Get the version
+        id: version
+        env:
+          VERSION_OVERRIDE: ${{ inputs.version }}
+        run: scripts/pq.py version ${VERSION_OVERRIDE:+--override "$VERSION_OVERRIDE"}
+
+      - name: Get the targets
+        id: targets
+        run: scripts/pq.py targets
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: vscode-csharp/package-lock.json
+
+      - name: Install the .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: vscode-csharp/msbuild/global.json
+
+      - name: Install the npm dependencies
+        working-directory: vscode-csharp
+        run: npm ci
+
+      - name: Run the unit tests
+        working-directory: vscode-csharp
+        run: |
+          npm run test:unit
+          npm run omnisharptest:unit
+
+  package:
+    name: Package ${{ matrix.target }}
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.check.outputs.targets) }}
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+
+      - name: Install uv
+        # setup-uv has no major version tag (v10), so use an exact version.
+        uses: astral-sh/setup-uv@v10.3.3
+
+      - name: Apply the patch queue and the transforms
+        run: scripts/pq.py prepare
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: vscode-csharp/package-lock.json
+
+      - name: Install the .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: vscode-csharp/msbuild/global.json
+
+      - name: Build the VSIX package
+        run: scripts/pq.py build --target "${{ matrix.target }}" --version "$VERSION"
+
+      - name: Check the VSIX package
+        run: scripts/pq.py verify vscode-csharp/vsix/*.vsix --version "$VERSION"
+
+      - name: Upload the VSIX package
+        uses: actions/upload-artifact@v7
+        with:
+          name: vsix-${{ matrix.target }}
+          path: vscode-csharp/vsix/*.vsix
+          if-no-files-found: error
+          retention-days: 30

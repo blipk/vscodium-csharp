@@ -1,0 +1,24 @@
+# Assigns each new issue to the owner of the repository.
+# Issues that the workflows make with GITHUB_TOKEN do not start workflows, so the update-upstream
+# workflow assigns its issues itself.
+name: Assign issues
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  assign:
+    name: Assign to the repository owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Assign the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+          OWNER: ${{ github.repository_owner }}
+        run: gh issue edit "$NUMBER" --repo "$GITHUB_REPOSITORY" --add-assignee "$OWNER"

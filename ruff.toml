@@ -1,0 +1,7 @@
+# Ruff settings for the Python tools in scripts/.
+# Lint: ruff check scripts/    Format: ruff format scripts/    Types: uvx mypy --strict scripts/
+line-length = 120
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "ANN", "RUF"]

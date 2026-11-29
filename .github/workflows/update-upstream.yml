@@ -1,0 +1,226 @@
+# Moves the patch queue to the newest upstream release and updates the NetCoreDbg packages.
+#
+# 1. "rebase" finds the newest upstream tag of the pinned channel and runs "scripts/pq.py rebase".
+#    It also runs "scripts/pq.py netcoredbg --update". It commits the changes to the branch
+#    "update/upstream" and does not change main yet.
+# 2. If the upstream tag changed, "release" builds, tests and publishes that commit.
+#    If only NetCoreDbg changed, "build" builds and tests it. The new NetCoreDbg ships with the next release.
+# 3. "promote" moves main to the tested commit (fast-forward only).
+#
+# GitHub cannot start a workflow from an event in the upstream repository, so this workflow polls
+# the upstream tags one time each day. A run without a new tag stops after a few seconds.
+#
+# If the patches do not apply to the new upstream release, the workflow opens an issue. The
+# scheduled runs then skip that tag while the issue is open, so the workflow does not fail every
+# day. Close the issue to try again, or start the workflow manually with the tag.
+# See docs/patch-queue.md for the steps to fix the patches.
+name: Update upstream
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The upstream tag to move to. Empty means the newest tag of the pinned channel.
+        type: string
+        default: ''
+      release:
+        description: Release after a successful update of the upstream tag
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-upstream
+  cancel-in-progress: false
+
+env:
+  UPDATE_BRANCH: update/upstream
+  # The title of the issue for a tag that the patches do not apply to is "<prefix> <tag>".
+  ISSUE_TITLE_PREFIX: Patches do not apply to upstream
+
+jobs:
+  rebase:
+    name: Rebase the patch queue
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: write
+      contents: write
+      issues: write
+    outputs:
+      updated: ${{ steps.commit.outputs.updated }}
+      upstream-changed: ${{ steps.commit.outputs.upstream-changed }}
+      sha: ${{ steps.commit.outputs.sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Keep the schedule enabled
+        # GitHub disables scheduled workflows after 60 days without repository activity.
+        # Enabling the workflow again through the API keeps the schedule alive.
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/update-upstream.yml/enable"
+
+      - name: Check out this repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Install uv
+        # setup-uv has no major version tag (v10), so use an exact version.
+        uses: astral-sh/setup-uv@v10.3.3
+
+      - name: Find the upstream tag
+        id: latest
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          if [ -n "$TAG_INPUT" ]; then
+            echo "latest=$TAG_INPUT" >> "$GITHUB_OUTPUT"
+          else
+            scripts/pq.py latest
+          fi
+
+      - name: Skip a tag that has an open issue
+        id: known
+        if: github.event_name == 'schedule'
+        env:
+          ISSUE_TITLE: ${{ env.ISSUE_TITLE_PREFIX }} ${{ steps.latest.outputs.latest }}
+        run: |
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$ISSUE_TITLE\" in:title" \
+            --json number,title --jq '.[] | select(.title == env.ISSUE_TITLE) | .number' | head -n 1)
+          if [ -n "$issue" ]; then
+            echo "::notice::Issue #$issue is open: the patches do not apply to this tag. Close the issue to try again."
+            echo "known=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Rebase the patch queue onto ${{ steps.latest.outputs.latest }}
+        id: rebase
+        if: steps.known.outputs.known != 'true'
+        env:
+          TAG: ${{ steps.latest.outputs.latest }}
+        run: scripts/pq.py rebase "$TAG"
+
+      - name: Update the NetCoreDbg packages
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: scripts/pq.py netcoredbg --update
+
+      - name: Commit the changes to the update branch
+        id: commit
+        env:
+          TAG: ${{ steps.latest.outputs.latest }}
+        run: |
+          # git status also shows new patch files, which git diff does not show.
+          if [ -z "$(git status --porcelain -- upstream.json netcoredbg.json patches)" ]; then
+            echo "Nothing changed."
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          upstream_changed=false
+          if [ -n "$(git status --porcelain -- upstream.json)" ]; then
+            upstream_changed=true
+          fi
+
+          message="Update upstream to $TAG"
+          if [ "$upstream_changed" = "false" ]; then
+            message="Update NetCoreDbg packages"
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add upstream.json netcoredbg.json patches
+          git commit --quiet --message "$message"
+          git push --force origin "HEAD:refs/heads/$UPDATE_BRANCH"
+
+          {
+            echo "updated=true"
+            echo "upstream-changed=$upstream_changed"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Open an issue because the patches do not apply
+        if: failure() && steps.rebase.outcome == 'failure'
+        env:
+          TAG: ${{ steps.latest.outputs.latest }}
+          ISSUE_TITLE: ${{ env.ISSUE_TITLE_PREFIX }} ${{ steps.latest.outputs.latest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DOCS_URL: ${{ github.server_url }}/${{ github.repository }}/blob/${{ github.event.repository.default_branch }}/docs/patch-queue.md
+        run: |
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$ISSUE_TITLE\" in:title" \
+            --json number,title --jq '.[] | select(.title == env.ISSUE_TITLE) | .number' | head -n 1)
+          if [ -n "$existing" ]; then
+            echo "Issue #$existing is open for $TAG."
+            exit 0
+          fi
+
+          body="The update workflow could not move the patch queue to upstream [$TAG](https://github.com/dotnet/vscode-csharp/releases/tag/$TAG). See the [workflow run]($RUN_URL).
+
+          Fix the patches on your computer:
+
+          \`\`\`bash
+          scripts/pq.py rebase $TAG
+          # Resolve the conflicts in vscode-csharp/, then:
+          scripts/pq.py rebase --continue
+          git add upstream.json patches && git commit -m 'Update upstream to $TAG'
+          \`\`\`
+
+          See [docs/patch-queue.md]($DOCS_URL#update-to-a-new-upstream-release).
+
+          Scheduled runs skip $TAG while this issue is open. Close it to try again."
+          # Issues from GITHUB_TOKEN do not start the assign-issues workflow, so assign the owner here.
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$body" \
+            --assignee "$GITHUB_REPOSITORY_OWNER"
+
+  release:
+    name: Release
+    needs: rebase
+    # A scheduled run has no inputs, and null == false in expressions, so test the event name.
+    if: needs.rebase.outputs.updated == 'true' && needs.rebase.outputs.upstream-changed == 'true' && (github.event_name == 'schedule' || inputs.release)
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      ref: ${{ needs.rebase.outputs.sha }}
+    secrets: inherit
+
+  build:
+    name: Build
+    needs: rebase
+    if: needs.rebase.outputs.updated == 'true' && !(needs.rebase.outputs.upstream-changed == 'true' && (github.event_name == 'schedule' || inputs.release))
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.rebase.outputs.sha }}
+
+  promote:
+    name: Move main to the tested commit
+    needs: [rebase, release, build]
+    if: always() && needs.rebase.outputs.updated == 'true' && (needs.release.result == 'success' || needs.build.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      SHA: ${{ needs.rebase.outputs.sha }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Fast-forward the default branch
+        run: |
+          git fetch --quiet origin "$UPDATE_BRANCH"
+          if [ "$(git rev-parse FETCH_HEAD)" != "$SHA" ]; then
+            echo "::error::The update branch changed during the run. Run the workflow again."
+            exit 1
+          fi
+          git merge --ff-only "$SHA"
+          git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
+          git push origin --delete "$UPDATE_BRANCH"

@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vsol <45532845+blipk@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:47:15 +1100
+Subject: [PATCH] telemetry: never send telemetry
+
+Use a reporter that does nothing in place of the reporter from
+@vscode/extension-telemetry. The real reporter is never made, so the
+extension does not connect to the telemetry service. The reporter gives
+the telemetry level "off", so the Roslyn server also gets
+"--telemetryLevel off".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/main.ts                             |  6 ++--
+ src/shared/disabledTelemetryReporter.ts | 41 +++++++++++++++++++++++++
+ 2 files changed, 44 insertions(+), 3 deletions(-)
+ create mode 100644 src/shared/disabledTelemetryReporter.ts
+
+diff --git a/src/main.ts b/src/main.ts
+index 600619a2f5cc498c3911196e47b5c534facc47a0..f55db69633bedfa665911818a438d96cc0fe2348 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -12,7 +12,7 @@ import { CsharpChannelObserver } from './shared/observers/csharpChannelObserver'
+ import { CsharpLoggerObserver } from './shared/observers/csharpLoggerObserver';
+ import { EventStream } from './eventStream';
+ import { PlatformInformation } from './shared/platform';
+-import TelemetryReporter from '@vscode/extension-telemetry';
++import { createDisabledTelemetryReporter } from './shared/disabledTelemetryReporter';
+ import { vscodeNetworkSettingsProvider } from './networkSettings';
+ import createOptionStream from './shared/observables/createOptionStream';
+ import { AbsolutePathPackage } from './packageManager/absolutePathPackage';
+@@ -39,8 +39,8 @@ export async function activate(
+ 
+     util.setExtensionPath(context.extension.extensionPath);
+ 
+-    const aiKey = context.extension.packageJSON.contributes.debuggers[0].aiKey;
+-    const reporter = new TelemetryReporter(aiKey);
++    // vscodium-csharp: this fork does not send telemetry.
++    const reporter = createDisabledTelemetryReporter();
+     // ensure it gets properly disposed. Upon disposal the events will be flushed.
+     context.subscriptions.push(reporter);
+ 
+diff --git a/src/shared/disabledTelemetryReporter.ts b/src/shared/disabledTelemetryReporter.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fac36b8e88b9f317dca2f276d3abbcfd8e8ac468
+--- /dev/null
++++ b/src/shared/disabledTelemetryReporter.ts
+@@ -0,0 +1,41 @@
++/* eslint-disable header/header */
++/*---------------------------------------------------------------------------------------------
++ *  vscodium-csharp: a telemetry reporter that never sends data.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import type TelemetryReporter from '@vscode/extension-telemetry';
++import type { Disposable, Event } from 'vscode';
++
++/** The telemetry levels of `@vscode/extension-telemetry`. */
++type TelemetryLevel = TelemetryReporter['telemetryLevel'];
++
++/** The telemetry level of the disabled reporter. The Roslyn server also gets this level. */
++const disabledTelemetryLevel: TelemetryLevel = 'off';
++
++/** A disposable that does nothing. */
++const emptyDisposable: Disposable = { dispose: () => undefined };
++
++/** An event that never fires, because the telemetry level never changes. */
++const neverFires: Event<TelemetryLevel> = () => emptyDisposable;
++
++/** Does nothing. All the send methods of the disabled reporter use it. */
++const ignore = (): void => undefined;
++
++/**
++ * Makes a telemetry reporter that never sends telemetry.
++ * This fork does not collect telemetry, so it uses this reporter in place of the reporter
++ * from `@vscode/extension-telemetry`. The real reporter is never made, so it cannot connect.
++ */
++const createDisabledTelemetryReporter = (): TelemetryReporter => ({
++    telemetryLevel: disabledTelemetryLevel,
++    onDidChangeTelemetryLevel: neverFires,
++    sendTelemetryEvent: ignore,
++    sendRawTelemetryEvent: ignore,
++    sendDangerousTelemetryEvent: ignore,
++    sendTelemetryErrorEvent: ignore,
++    sendDangerousTelemetryErrorEvent: ignore,
++    dispose: async () => undefined,
++});
++
++export { createDisabledTelemetryReporter };
