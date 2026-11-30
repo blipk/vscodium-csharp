@@ -68,6 +68,10 @@ jobs:
       - name: Install uv
         # setup-uv has no major version tag (v10), so use an exact version.
         uses: astral-sh/setup-uv@v10.3.3
+        with:
+          # The tools are uv scripts without a lock file or a requirements file, so the
+          # cache has no key file. A cache would only hold ruff and mypy.
+          enable-cache: false
 
       - name: Check the Python tools
         run: |
@@ -130,6 +134,10 @@ jobs:
       - name: Install uv
         # setup-uv has no major version tag (v10), so use an exact version.
         uses: astral-sh/setup-uv@v10.3.3
+        with:
+          # The tools are uv scripts without a lock file or a requirements file, so the
+          # cache has no key file. A cache would only hold ruff and mypy.
+          enable-cache: false
 
       - name: Apply the patch queue and the transforms
         run: scripts/pq.py prepare
