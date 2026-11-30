@@ -67,7 +67,7 @@ jobs:
 
       - name: Install uv
         # setup-uv has no major version tag (v10), so use an exact version.
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           # The tools are uv scripts without a lock file or a requirements file, so the
           # cache has no key file. A cache would only hold ruff and mypy.
@@ -133,7 +133,7 @@ jobs:
 
       - name: Install uv
         # setup-uv has no major version tag (v10), so use an exact version.
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           # The tools are uv scripts without a lock file or a requirements file, so the
           # cache has no key file. A cache would only hold ruff and mypy.
