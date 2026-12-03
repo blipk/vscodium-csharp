@@ -17,7 +17,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 src/shared/disabledTelemetryReporter.ts
 
 diff --git a/src/main.ts b/src/main.ts
-index 600619a2f5cc498c3911196e47b5c534facc47a0..f55db69633bedfa665911818a438d96cc0fe2348 100644
+index 1f905d5478da90435f0f29b48935d52fa6a6ea37..859ef589aed8fadc65d38ed8aa16fba734ae5039 100644
 --- a/src/main.ts
 +++ b/src/main.ts
 @@ -12,7 +12,7 @@ import { CsharpChannelObserver } from './shared/observers/csharpChannelObserver'
@@ -29,7 +29,7 @@ index 600619a2f5cc498c3911196e47b5c534facc47a0..f55db69633bedfa665911818a438d96c
  import { vscodeNetworkSettingsProvider } from './networkSettings';
  import createOptionStream from './shared/observables/createOptionStream';
  import { AbsolutePathPackage } from './packageManager/absolutePathPackage';
-@@ -39,8 +39,8 @@ export async function activate(
+@@ -41,8 +41,8 @@ export async function activate(
  
      util.setExtensionPath(context.extension.extensionPath);
  

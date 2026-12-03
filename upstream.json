@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/dotnet/vscode-csharp.git",
   "channel": "release",
-  "tag": "v2.160.4",
-  "commit": "87fca8f19e800a439147d8bc139deaf32092deb3"
+  "tag": "v11.10.7",
+  "commit": "23835786d46d44ca6cd15e363be4d57e49cd52e6"
 }

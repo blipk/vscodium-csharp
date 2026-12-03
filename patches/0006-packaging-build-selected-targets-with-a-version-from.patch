@@ -115,7 +115,7 @@ index 0000000000000000000000000000000000000000..c21113303740087a3d9ed03f51d805ba
 +
 +export { nbgvWithVersionOverride, selectTargets };
 diff --git a/tasks/packaging/offlinePackagingTasks.ts b/tasks/packaging/offlinePackagingTasks.ts
-index 5ac4740cf45bdc18687b36948851b8981fd8d27c..31f2eed05d45ec90db573c0bd162421e53bc2c7e 100644
+index 90938f7369d1f954d170e74f743b25744792eb32..62719e11184cdc8b18cb27be5c8831ae24dafb7c 100644
 --- a/tasks/packaging/offlinePackagingTasks.ts
 +++ b/tasks/packaging/offlinePackagingTasks.ts
 @@ -5,7 +5,8 @@
